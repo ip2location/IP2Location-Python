@@ -1,3 +1,17 @@
+8.12.0	2026-12-15
+	* Fixed wrong results and exceptions when one database object is shared by several threads.
+	* SHARED_MEMORY mode now opens the BIN file read-only.
+	* Truncated or corrupt BIN files now raise ValueError and no longer leave the file open.
+	* Fixed iterating over the database (AttributeError, repeated IP, extra rows).
+	* Web service: added a timeout, raise IP2LocationAPIError on network and HTTP errors, fixed getcredit() when the response has no key, and deprecated usessl=False.
+	* IP2LocationIPTools: cidr_to_ipv4 and cidr_to_ipv6 now accept host bits and reject the wrong address family, and invalid input returns None.
+	* Invalid IP address records now also set as_domain, as_usagetype and as_cidr, and non-string input no longer raises TypeError.
+	* Moved shared helper functions to one module and removed unused code.
+	* Dropped Python 2 code. Python 3.8 or later is now required.
+
+8.11.0	2025-09-04
+	* Added support for AS domain, AS usage type and AS CIDR.
+
 8.10.5	2025-02-21
 	* Tested with Python 3.13.
 

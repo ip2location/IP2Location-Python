@@ -1,15 +1,13 @@
-import sys
 import struct
 import socket
-import re
-import json
 import os
 import ipaddress
-import binascii
-from re import match
+import threading
 
 MAX_IPV4_RANGE = 4294967295
 MAX_IPV6_RANGE = 340282366920938463463374607431768211455
+
+_CORRUPT = "The BIN file is truncated or corrupt."
 
 _COUNTRY_POSITION             = (0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2)
 _REGION_POSITION              = (0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3)
@@ -39,97 +37,7 @@ _ASDOMAIN_POSITION            = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 _ASUSAGETYPE_POSITION         = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 27)
 _ASCIDR_POSITION              = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28)
 
-if sys.version < '3':
-    import urllib, httplib
-    def urlencode(x):
-        return urllib.urlencode(x)
-    def httprequest(x, usessl):
-        try:
-            # conn = httplib.HTTPConnection("api.ip2location.com")
-            if (usessl is True):
-                conn = httplib.HTTPSConnection("api.ip2location.com")
-            else:
-                conn = httplib.HTTPConnection("api.ip2location.com")
-            conn.request("GET", "/v2/?" + x)
-            res = conn.getresponse()
-            return json.loads(res.read())
-        except:
-            return None
-    def u(x):
-        return x.decode('utf-8')
-    def b(x):
-        return str(x)
-else:
-    import urllib.parse, http.client
-    def urlencode(x):
-        return urllib.parse.urlencode(x)
-    def httprequest(x, usessl):
-        try:
-            # conn = http.client.HTTPConnection("api.ip2location.com")
-            if (usessl is True):
-                conn = http.client.HTTPSConnection("api.ip2location.com")
-            else:
-                conn = http.client.HTTPConnection("api.ip2location.com")
-            conn.request("GET", "/v2/?" + x)
-            res = conn.getresponse()
-            return json.loads(res.read())
-        except:
-            return None
-    def u(x):
-        if isinstance(x, bytes):
-            return x.decode()
-        return x
-    def b(x):
-        if isinstance(x, bytes):
-            return x
-        return x.encode('ascii')
-        
-# Windows version of Python does not provide it
-# for compatibility with older versions of Windows.
-if not hasattr(socket, 'inet_pton'):
-    def inet_pton(t, addr):
-        import ctypes
-        a = ctypes.WinDLL('ws2_32.dll')
-        in_addr_p = ctypes.create_string_buffer(b(addr))
-        if t == socket.AF_INET:
-            out_addr_p = ctypes.create_string_buffer(4)
-        elif t == socket.AF_INET6:
-            out_addr_p = ctypes.create_string_buffer(16)
-        n = a.inet_pton(t, in_addr_p, out_addr_p)
-        if n == 0:
-            raise ValueError('Invalid address')
-        return out_addr_p.raw
-    socket.inet_pton = inet_pton
-
-def is_ipv4(ip):
-    if '.' in ip:
-        ip_parts = ip.split('.')
-        if len(ip_parts) == 4:
-            for i in range(0,len(ip_parts)):
-                if str(ip_parts[i]).isdigit():
-                    if int(ip_parts[i]) > 255:
-                        return False
-                else:
-                    return False
-            pattern = r'^([0-9]{1,3}[.]){3}[0-9]{1,3}$'
-            if match(pattern, ip) is not None:
-                return 4
-        else:
-            return False
-    else:
-        return False
-    return False
-
-def is_ipv6(hostname):
-    if ':' in hostname:
-        return 6
-    return False
-
-def is_valid_ip(hostname):
-    if is_ipv4(hostname) is not False or is_ipv6(hostname) is not False:
-        return True
-    else:
-        return False
+from IP2Location._utils import u, is_ipv4, is_ipv6, is_valid_ip  # noqa: F401 (kept so existing imports still work)
 
 class IP2LocationRecord:
     ''' IP2Location record with all fields from the database '''
@@ -169,6 +77,14 @@ class IP2LocationRecord:
     def __repr__(self):
         return repr(self.__dict__)
 
+def _unavailable_record(message):
+    ''' A record with every field except ip set to message '''
+    rec = IP2LocationRecord()
+    for name, value in vars(IP2LocationRecord).items():
+        if not name.startswith('_') and name != 'ip' and not callable(value):
+            setattr(rec, name, message)
+    return rec
+
 class IP2Location(object):
     ''' IP2Location database '''
 
@@ -177,6 +93,8 @@ class IP2Location(object):
             
         '''
         self.mode = mode
+        # Guards the file position shared by all threads using this object
+        self._lock = threading.Lock()
         
         if filename is not None:
             if os.path.isfile(filename) == False:
@@ -194,46 +112,84 @@ class IP2Location(object):
         self.close()
 
     def open(self, filename):
-        ''' Opens a database file '''
+        ''' Opens a database file read-only
+
+            To update a BIN file that may be in use, do not overwrite it in
+            place. Write the new file to a temporary file in the same folder,
+            move it over the old one with os.replace(), then reopen. On
+            Windows, every process must close the old file before os.replace()
+            can succeed. Do not call open() or close() while other threads are
+            doing lookups on the same object.
+        '''
         # Ensure old file is closed before opening a new one
         self.close()
 
         if (self.mode == 'SHARED_MEMORY'):
             import mmap
-            db1 = open(filename, 'r+b')
-            self._f = mmap.mmap(db1.fileno(), 0)
-            db1.close()
-            del db1
+            with open(filename, 'rb') as db1:
+                self._f = mmap.mmap(db1.fileno(), 0, access=mmap.ACCESS_READ)
         elif (self.mode == 'FILE_IO'):
             self._f = open(filename, 'rb')
         else:
             raise ValueError("Invalid mode. Please enter either FILE_IO or SHARED_MEMORY.")
-        if (self.mode == 'SHARED_MEMORY'):
-            # We can directly use slice notation to read content from mmap object. https://docs.python.org/3/library/mmap.html?highlight=mmap#module-mmap
-            header_row = self._f[0:32]
-        else:
-            self._f.seek(0)
-            header_row = self._f.read(32)
-        self._dbtype = struct.unpack('B', header_row[0:1])[0]
-        self._dbcolumn = struct.unpack('B', header_row[1:2])[0]
-        self._dbyear = struct.unpack('B', header_row[2:3])[0]
-        self._dbmonth = struct.unpack('B', header_row[3:4])[0]
-        self._dbday = struct.unpack('B', header_row[4:5])[0]
-        self._ipv4dbcount = struct.unpack('<I', header_row[5:9])[0]
-        self._ipv4dbaddr = struct.unpack('<I', header_row[9:13])[0]
-        self._ipv6dbcount = struct.unpack('<I', header_row[13:17])[0]
-        self._ipv6dbaddr = struct.unpack('<I', header_row[17:21])[0]
-        self._ipv4indexbaseaddr = struct.unpack('<I', header_row[21:25])[0]
-        self._ipv6indexbaseaddr = struct.unpack('<I', header_row[25:29])[0]
-        self._productcode = struct.unpack('B', header_row[29:30])[0]
-        self._licensecode = struct.unpack('B', header_row[30:31])[0]
-        self._databasesize = struct.unpack('B', header_row[31:32])[0]
-        if (self._productcode != 1) :
-            if (self._dbyear > 20 and self._productcode != 0) :
-                self._f.close()
-                del self._f
-                raise ValueError("Incorrect IP2Location BIN file format. Please make sure that you are using the latest IP2Location BIN file.")
+        try:
+            if (self.mode == 'SHARED_MEMORY'):
+                # We can directly use slice notation to read content from mmap object. https://docs.python.org/3/library/mmap.html?highlight=mmap#module-mmap
+                header_row = self._f[0:32]
+            else:
+                self._f.seek(0)
+                header_row = self._f.read(32)
+            if len(header_row) < 32:
+                raise ValueError(_CORRUPT + " The header is incomplete.")
+            self._dbtype = struct.unpack('B', header_row[0:1])[0]
+            self._dbcolumn = struct.unpack('B', header_row[1:2])[0]
+            self._dbyear = struct.unpack('B', header_row[2:3])[0]
+            self._dbmonth = struct.unpack('B', header_row[3:4])[0]
+            self._dbday = struct.unpack('B', header_row[4:5])[0]
+            self._ipv4dbcount = struct.unpack('<I', header_row[5:9])[0]
+            self._ipv4dbaddr = struct.unpack('<I', header_row[9:13])[0]
+            self._ipv6dbcount = struct.unpack('<I', header_row[13:17])[0]
+            self._ipv6dbaddr = struct.unpack('<I', header_row[17:21])[0]
+            self._ipv4indexbaseaddr = struct.unpack('<I', header_row[21:25])[0]
+            self._ipv6indexbaseaddr = struct.unpack('<I', header_row[25:29])[0]
+            self._productcode = struct.unpack('B', header_row[29:30])[0]
+            self._licensecode = struct.unpack('B', header_row[30:31])[0]
+            self._databasesize = struct.unpack('B', header_row[31:32])[0]
+            if (self._productcode != 1) :
+                if (self._dbyear > 20 and self._productcode != 0) :
+                    raise ValueError("Incorrect IP2Location BIN file format. Please make sure that you are using the latest IP2Location BIN file.")
+            self._check_layout()
+        except BaseException:
+            self.close()
+            raise
 
+    def _check_layout(self):
+        ''' Checks that the header describes data that fits inside the file '''
+        positions = [value for name, value in globals().items() if name.endswith('_POSITION')]
+        if not 1 <= self._dbtype < len(_COUNTRY_POSITION):
+            raise ValueError(_CORRUPT + " Unknown database type %d." % self._dbtype)
+        if self._dbcolumn < max(value[self._dbtype] for value in positions):
+            raise ValueError(_CORRUPT + " Too few columns for database type %d." % self._dbtype)
+
+        if self.mode == 'SHARED_MEMORY':
+            filesize = len(self._f)
+        else:
+            filesize = os.fstat(self._f.fileno()).st_size
+
+        # (row count, data address, row width, extra bytes after last row, index address)
+        width = self._dbcolumn * 4
+        sections = ((self._ipv4dbcount, self._ipv4dbaddr, width, 4, self._ipv4indexbaseaddr),
+                    (self._ipv6dbcount, self._ipv6dbaddr, width + 12, 16, self._ipv6indexbaseaddr))
+        if not any(section[0] for section in sections):
+            raise ValueError(_CORRUPT + " It contains no records.")
+        for count, addr, row, tail, index in sections:
+            if count == 0:
+                continue
+            # Addresses are 1-based and the header uses the first 32 bytes
+            if addr <= 32 or addr - 1 + count * row + tail > filesize:
+                raise ValueError(_CORRUPT + " The data does not fit in the file.")
+            if index and (index <= 32 or index - 1 + 65536 * 8 > filesize):
+                raise ValueError(_CORRUPT + " The index does not fit in the file.")
 
     def close(self):
         if hasattr(self, '_f'):
@@ -241,6 +197,8 @@ class IP2Location(object):
             self._f.close()
             del self._f
 
+    # Each get_* helper below does a full lookup. To read several fields
+    # of one address, call get_all() once instead.
     def get_country_short(self, ip):
         ''' Get country_short '''
         rec = self.get_all(ip)
@@ -378,25 +336,28 @@ class IP2Location(object):
         '''
         return self._get_record(addr)
 
+    def _read_at(self, pos, size):
+        ''' Reads size bytes at pos. Safe to call from multiple threads. '''
+        if self.mode == 'SHARED_MEMORY':
+            # Slicing does not use the mmap file position
+            return self._f[pos:pos + size]
+        with self._lock:
+            self._f.seek(pos)
+            return self._f.read(size)
+
     def _reads(self, offset):
-        self._f.seek(offset - 1)
-        ''''''
-        data = self._f.read(257)
+        data = self._read_at(offset - 1, 257)
         char_count = struct.unpack('B', data[0:1])[0]
+        if len(data) < char_count + 1:
+            raise ValueError(_CORRUPT)
         string = data[1:char_count+1]
-        if sys.version < '3':
-            return str(string.decode('iso-8859-1').encode('utf-8'))
-        else :
-            return u(string.decode('iso-8859-1').encode('utf-8'))
+        return string.decode('iso-8859-1')
 
     def _readi(self, offset):
-        self._f.seek(offset - 1)
-        # return struct.unpack('<I', self._f.read(4))[0]
-        return struct.unpack('<L', self._f.read(4))[0]
+        return struct.unpack('<L', self._read_at(offset - 1, 4))[0]
 
     def _readf(self, offset):
-        self._f.seek(offset - 1)
-        return struct.unpack('<f', self._f.read(4))[0]
+        return struct.unpack('<f', self._read_at(offset - 1, 4))[0]
 
     def _readip(self, offset, ipv):
         if ipv == 4:
@@ -411,7 +372,7 @@ class IP2Location(object):
         elif ipv == 6:
             return str(self._readip(offset, ipv))
 
-    def _read_record(self, mid, ipv):
+    def _read_record(self, mid, ipv, original_ip=''):
         rec = IP2LocationRecord()
 
         if ipv == 4:
@@ -426,17 +387,17 @@ class IP2Location(object):
         def calc_off(what, mid):
             return baseaddr + mid * (self._dbcolumn * 4 + off) + off + 4 * (what[self._dbtype]-1)
 
-        if (self.mode == 'SHARED_MEMORY'):
-            # We can directly use slice notation to read content from mmap object. https://docs.python.org/3/library/mmap.html?highlight=mmap#module-mmap
-            raw_positions_row = self._f[ (calc_off(_COUNTRY_POSITION, mid)) - 1 : (calc_off(_COUNTRY_POSITION, mid)) - 1 + dbcolumn_width]
-        else:
-            self._f.seek((calc_off(_COUNTRY_POSITION, mid)) - 1)
-            raw_positions_row = self._f.read(dbcolumn_width)
+        raw_positions_row = self._read_at(calc_off(_COUNTRY_POSITION, mid) - 1, dbcolumn_width)
 
-        if self.original_ip != '':
-            rec.ip = self.original_ip
+        if original_ip != '':
+            rec.ip = original_ip
         else:
-            rec.ip = self._readips(baseaddr + (mid) * self._dbcolumn * 4, ipv)
+            # ip_from is the first field of the row
+            if ipv == 4:
+                rec.ip = self._readips(baseaddr + mid * self._dbcolumn * 4, ipv)
+            else:
+                ip_from = self._readip(baseaddr + mid * (self._dbcolumn * 4 + 12), ipv)
+                rec.ip = str(ipaddress.IPv6Address(ip_from))
 
         if _COUNTRY_POSITION[self._dbtype] != 0:
             rec.country_short = self._reads(struct.unpack('<I', raw_positions_row[0 : ((_COUNTRY_POSITION[self._dbtype]-1) * 4)])[0] + 1)
@@ -522,85 +483,44 @@ class IP2Location(object):
         return rec
 
     def __iter__(self):
-        low, high = 0, self._ipv4dbcount
-        while low <= high:
-            yield self._read_record(low, 4)
-            low += 1
-
-        low, high = 0, self._ipv6dbcount
-        while low <= high:
-            yield self._read_record(low, 6)
-            low += 1
-
-    def _ip2no(self, addr):
-        no = 0
-        block = addr.split('.')
-        no = block[3]
-        no = no + block[2] * 256
-        no = no + block[1] * 256 * 256
-        no = no + block[0] * 256 * 256 * 256
-        return int(no)
-
-    def calc_off(self, off, baseaddr, what, mid):
-        # return baseaddr + mid * (self._dbcolumn * 4 + off) + off + 4 * (what[self._dbtype]-1)
-        return baseaddr + mid * (self._dbcolumn * 4 + off) + off + 4 * (what-1)
+        ''' Yields every IPv4 row, then every IPv6 row. rec.ip is the first address of the row. '''
+        for count, ipv in ((self._ipv4dbcount, 4), (self._ipv6dbcount, 6)):
+            for row in range(count):
+                try:
+                    rec = self._read_record(row, ipv)
+                except (struct.error, IndexError):
+                    raise ValueError(_CORRUPT)
+                yield rec
 
     def read32x2(self, offset):
-        self._f.seek(offset - 1)
-        data = self._f.read(8)
+        data = self._read_at(offset - 1, 8)
         return struct.unpack('<L', data[0:4])[0], struct.unpack('<L', data[4:8])[0]
 
     def readRow32(self, offset):
         data_length = self._dbcolumn * 4 + 4
-        self._f.seek(offset - 1)
-        raw_data = self._f.read(data_length)
+        raw_data = self._read_at(offset - 1, data_length)
         ip_from = struct.unpack('<L', raw_data[0:4])[0]
         ip_to = struct.unpack('<L', raw_data[data_length-4:data_length])[0]
         return (ip_from, ip_to)
 
     def readRow128(self, offset):
         data_length = self._dbcolumn * 4 + 12 + 16
-        self._f.seek(offset - 1)
-        raw_data = self._f.read(data_length)
+        raw_data = self._read_at(offset - 1, data_length)
         return ((struct.unpack('<L', raw_data[12:16])[0] << 96) | (struct.unpack('<L', raw_data[8:12])[0] << 64) | (struct.unpack('<L', raw_data[4:8])[0] << 32) | struct.unpack('<L', raw_data[0:4])[0], (struct.unpack('<L', raw_data[data_length-4:data_length])[0] << 96) | (struct.unpack('<L', raw_data[data_length-8:data_length-4])[0] << 64) | (struct.unpack('<L', raw_data[data_length-12:data_length-8])[0] << 32) | struct.unpack('<L', raw_data[data_length-16:data_length-12])[0])
 
-    def _parse_addr(self, addr): 
-        ''' Parses address and returns IP version. Raises exception on invalid argument '''
-        ipv = 0
-        ipnum = -1
-        if is_ipv6(addr) == 6:
-            try:
-                ipv = 6
-                # ipnum = int(int(ipaddress.IPv6Address(addr)).__str__())
-                a, b = struct.unpack('!QQ', socket.inet_pton(socket.AF_INET6, addr))
-                ipnum = (a << 64) | b
-                '''
-                # Convert ::FFFF:x.y.z.y to IPv4
-                if addr.lower().startswith('::ffff:'):
-                    try:
-                        socket.inet_pton(socket.AF_INET, addr)
-                        ipv = 4
-                    except:
-                        # reformat ipv4 address in ipv6 
-                        if ((ipnum >= 281470681743360) and (ipnum <= 281474976710655)):
-                            ipv = 4
-                            ipnum = ipnum - 281470681743360
-                        else:
-                            ipv = 6
-                else:
-                    #reformat 6to4 address to ipv4 address 2002:: to 2002:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF
-                    if ((ipnum >= 42545680458834377588178886921629466624) and (ipnum <= 42550872755692912415807417417958686719)):
-                        ipv = 4
-                        ipnum = ipnum >> 80
-                        ipnum = ipnum % 4294967296
-                    #reformat Teredo address to ipv4 address 2001:0000:: to 2001:0000:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:
-                    elif ((ipnum >= 42540488161975842760550356425300246528) and (ipnum <= 42540488241204005274814694018844196863)):
-                        ipv = 4
-                        ipnum = ~ ipnum
-                        ipnum = ipnum % 4294967296
-                    else:
-                        ipv = 6
-                '''
+    def _parse_addr(self, addr):
+        ''' Returns (IP version, IP number), or (0, -1) if addr is not a valid IP address '''
+        # Only text is parsed: ip_address() would also accept integers and bytes.
+        # Zone IDs such as fe80::1%eth0 are rejected.
+        if not isinstance(addr, str) or '%' in addr:
+            return 0, -1
+        try:
+            address = ipaddress.ip_address(addr)
+        except ValueError:
+            return 0, -1
+        ipv = address.version
+        ipnum = int(address)
+        if ipv == 6:
                 #reformat 6to4 address to ipv4 address 2002:: to 2002:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF
                 if ((ipnum >= 42545680458834377588178886921629466624) and (ipnum <= 42550872755692912415807417417958686719)):
                     ipv = 4
@@ -617,51 +537,21 @@ class IP2Location(object):
                     ipnum = ipnum - 281470681743360
                 else:
                     ipv = 6
-            except (socket.error, OSError, ValueError):
-                ipv = 0
-                ipnum = -1
-        elif is_ipv4(addr) == 4 and '256' not in addr:
-            try:
-                # ipnum = int(ipaddress.IPv4Address(addr))
-                ipnum = struct.unpack('!L', socket.inet_pton(socket.AF_INET, addr))[0]
-                ipv = 4
-            except (socket.error, OSError, ValueError):
-                ipv = 0
-                ipnum = -1
         return ipv, ipnum
-        
+
     def _get_record(self, ip):
-        self.original_ip = ip
+        try:
+            return self._lookup(ip)
+        except (struct.error, IndexError):
+            raise ValueError(_CORRUPT)
+
+    def _lookup(self, ip):
         low = 0
+        if isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            ip = str(ip)
         ipv, ipnum = self._parse_addr(ip)
         if ipv == 0:
-            rec = IP2LocationRecord()
-            rec.country_short = "INVALID IP ADDRESS"
-            rec.country_long = "INVALID IP ADDRESS"
-            rec.region = "INVALID IP ADDRESS"
-            rec.city = "INVALID IP ADDRESS"
-            rec.isp = "INVALID IP ADDRESS"
-            rec.latitude = "INVALID IP ADDRESS"
-            rec.longitude = "INVALID IP ADDRESS"
-            rec.domain = "INVALID IP ADDRESS"
-            rec.zipcode = "INVALID IP ADDRESS"
-            rec.timezone = "INVALID IP ADDRESS"
-            rec.netspeed = "INVALID IP ADDRESS"
-            rec.idd_code = "INVALID IP ADDRESS"
-            rec.area_code = "INVALID IP ADDRESS"
-            rec.weather_code = "INVALID IP ADDRESS"
-            rec.weather_name = "INVALID IP ADDRESS"
-            rec.mcc = "INVALID IP ADDRESS"
-            rec.mnc = "INVALID IP ADDRESS"
-            rec.mobile_brand = "INVALID IP ADDRESS"
-            rec.elevation = "INVALID IP ADDRESS"
-            rec.usage_type = "INVALID IP ADDRESS"
-            rec.address_type = "INVALID IP ADDRESS"
-            rec.category = "INVALID IP ADDRESS"
-            rec.district = "INVALID IP ADDRESS"
-            rec.asn = "INVALID IP ADDRESS"
-            rec.as_name = "INVALID IP ADDRESS"
-            return rec
+            return _unavailable_record("INVALID IP ADDRESS")
         else:
             if ipv == 4:
                 # ipno = struct.unpack('!L', socket.inet_pton(socket.AF_INET, ip))[0]
@@ -669,7 +559,6 @@ class IP2Location(object):
                     ipno = ipnum - 1
                 else:
                     ipno = ipnum
-                off = 0
                 baseaddr = self._ipv4dbaddr
                 high = self._ipv4dbcount
                 if self._ipv4indexbaseaddr > 0:
@@ -681,40 +570,13 @@ class IP2Location(object):
             elif ipv == 6:
                 if self._ipv6dbcount == 0:
                     # raise ValueError('Please use IPv6 BIN file for IPv6 Address.')
-                    rec = IP2LocationRecord()
-                    rec.country_short = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.country_long = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.region = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.city = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.isp = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.latitude = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.longitude = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.domain = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.zipcode = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.timezone = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.netspeed = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.idd_code = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.area_code = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.weather_code = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.weather_name = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.mcc = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.mnc = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.mobile_brand = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.elevation = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.usage_type = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.address_type = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.category = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.district = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.asn = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    rec.as_name = "IPV6 ADDRESS MISSING IN IPV4 BIN"
-                    return rec
+                    return _unavailable_record("IPV6 ADDRESS MISSING IN IPV4 BIN")
                 # a, b = struct.unpack('!QQ', socket.inet_pton(socket.AF_INET6, ip))
                 # ipno = (a << 64) | b
                 if (ipnum == MAX_IPV6_RANGE):
                     ipno = ipnum - 1
                 else:
                     ipno = ipnum
-                off = 12
                 baseaddr = self._ipv6dbaddr
                 high = self._ipv6dbcount
                 if self._ipv6indexbaseaddr > 0:
@@ -730,7 +592,7 @@ class IP2Location(object):
                     ipfrom, ipto = self.readRow128(baseaddr + mid * ((self._dbcolumn * 4) + 12) )
 
                 if ipfrom <= ipno < ipto:
-                    return self._read_record(mid, ipv)
+                    return self._read_record(mid, ipv, ip)
                 else:
                     if ipno < ipfrom:
                         high = mid - 1

@@ -15,21 +15,21 @@ An outdated BIN database was provided in the databases folder for your testing. 
 
 ## Requirements
 
-1.  Python 3.5 and above.
+1.  Python 3.8 and above.
 
 ## Installation
-
-### Manual Installation
-
-1.  Unzip the package.
-2.  Execute python setup.py build
-3.  Execute python setup.py install
 
 ### Installation using PyPI.
 
 ``` bash
 pip install IP2Location
 ```
+
+### Manual Installation
+
+1.  Unzip the package.
+2.  Execute python setup.py build
+3.  Execute python setup.py install
 
 ### Installation in Arch Linux
 
@@ -72,8 +72,8 @@ print("Domain Name           : " + rec.domain)
 print("ZIP Code              : " + rec.zipcode)
 print("Time Zone             : " + rec.timezone)
 print("Net Speed             : " + rec.netspeed)
-print("Area Code             : " + rec.idd_code)
-print("IDD Code              : " + rec.area_code)
+print("Area Code             : " + rec.area_code)
+print("IDD Code              : " + rec.idd_code)
 print("Weather Station Code  : " + rec.weather_code)
 print("Weather Station Name  : " + rec.weather_name)
 print("MCC                   : " + rec.mcc)

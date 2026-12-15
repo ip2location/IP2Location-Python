@@ -4,7 +4,12 @@ import pytest
 
 import os, IP2Location
 
-country = IP2Location.Country(os.path.join("data", "IP2LOCATION-COUNTRY-INFORMATION-BASIC.CSV"))
+CSV_FILE = os.path.join("data", "IP2LOCATION-COUNTRY-INFORMATION-BASIC.CSV")
+
+if not os.path.isfile(CSV_FILE):
+    pytest.skip(CSV_FILE + " is not found. Download it from https://www.ip2location.com/free/country-information", allow_module_level=True)
+
+country = IP2Location.Country(CSV_FILE)
 
 def test_country_code_field():
     country_information = country.get_country_info("US")

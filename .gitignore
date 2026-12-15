@@ -8,4 +8,6 @@ dist/
 htmlcov/
 .tox/
 docs/_build/
+docs/build/
 *.egg-info
+*.bak
