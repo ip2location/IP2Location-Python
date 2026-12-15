@@ -19,7 +19,7 @@ To learn more about installation, usage, and code examples, please visit the dev
 To use this library, you must download the IP2Location BIN database.
 
 - Download Free IP2Location LITE databases at [https://www.ip2location.com/database/lite](https://www.ip2location.com/database/lite)
-- Download IP2Location commercial databases at [https://www.ip2location.com](https://www.ip2location.com/developers)
+- Download IP2Location commercial databases at [https://www.ip2location.com/database/ip2location](https://www.ip2location.com/database/ip2location)
 
 # Data License
 

@@ -5,9 +5,9 @@
 This library requires IP2Location BIN database to function. You may
 download the BIN database at
 
--   IP2Location LITE BIN Data (Free): <https://lite.ip2location.com>
+-   IP2Location LITE BIN Data (Free): <https://www.ip2location.com/database/lite>
 -   IP2Location Commercial BIN Data (Comprehensive):
-    <https://www.ip2location.com>
+    <https://www.ip2location.com/database/ip2location>
 
 :::{note}
 An outdated BIN database was provided in the databases folder for your testing. You are recommended to visit the above links to download the latest BIN database.
@@ -89,7 +89,7 @@ print("AS                    : " + rec.as_name)
 print("AS Domain             : " + rec.as_domain)
 print("AS Usage Type         : " + rec.as_usagetype)
 print("AS CIDR               : " + rec.as_cidr)
-print("\nYou may download the DB26 sample BIN at http://www.ip2location.com/downloads/sample6.bin.db26.zip for full data display.")
+print("\nYou may download the DB26 sample BIN at https://cdn.ip2location.com/samples/sample.bin.db26.zip for full data display.")
 ```
 
 ### Processing IP address using IP Tools class
